@@ -97,7 +97,7 @@ def _ensure_ready() -> W.Window:
     win = _require_window()
     W.bring_on_screen(win)
     if not W.dialogs():
-        win = W.maximize(win)
+        win = W.place(win)
     W.assert_vroid_focused()
     return win
 

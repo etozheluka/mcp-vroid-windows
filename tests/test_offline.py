@@ -173,3 +173,25 @@ def test_ocr_finds_editor_tabs():
 def test_ocr_finds_export_settings_caption():
     img = Image.open(DOCS / "export-vrm.png").convert("RGB")
     assert L.find_text(img, "Settings") is not None
+
+
+# --- split-screen geometry ------------------------------------------------------------
+
+def test_split_rect():
+    assert W.split_rect((0, 0, 2560, 1400), "left", 0.6) == (0, 0, 1536, 1400)
+    assert W.split_rect((0, 0, 2560, 1400), "right", 0.5) == (1280, 0, 1280, 1400)
+    assert W.split_rect((-1920, 10, 1920, 1000), "right", 0.25) == (-480, 10, 480, 1000)
+
+
+def test_anchors_match_upstream_when_full_size_and_hug_edges_when_split():
+    from mcp_vroid.driver import actions as A
+    full = Shot(Image.new("RGB", (2560, 1440)), Path("f.png"), 0, 0)
+    assert abs(A._xr(full, 0.9785) - int(2560 * 0.9785)) <= 1
+    assert abs(A._xl(full, 0.0094) - int(2560 * 0.0094)) <= 1
+    assert A._xc(full, 0.5) == 1280
+    # measured on VRoid 2.17.1, window 1520x1401: the Main Color hex box
+    # spans x 1320-1503, the left rail icons sit at x ~24
+    split = Shot(Image.new("RGB", (1520, 1401)), Path("s.png"), 0, 0)
+    assert 1320 < A._xr(split, 0.9435) < 1503
+    assert 15 < A._xl(split, 0.0094) < 35
+    assert A._xc(split, 0.5) == 760

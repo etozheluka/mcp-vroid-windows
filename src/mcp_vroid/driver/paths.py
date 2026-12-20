@@ -1,7 +1,11 @@
 """Where the driver writes its artifacts, finds tesseract, and the file guards.
 
-    MCP_VROID_CAPTURES   screenshots     default %LOCALAPPDATA%\\mcp-vroid\\captures
-    MCP_VROID_OUT        exported files  default %LOCALAPPDATA%\\mcp-vroid\\out
+    MCP_VROID_CAPTURES   screenshots     default Documents\\mcp-vroid\\captures
+    MCP_VROID_OUT        exported files  default Documents\\mcp-vroid\\out
+
+Not %LOCALAPPDATA%: a packaged (MSIX) client such as the Claude desktop app
+redirects its children's writes there into its own private folder, so files
+would land somewhere the user never looks.
     MCP_VROID_TESSERACT  tesseract.exe   default the UB-Mannheim install path, then PATH
 """
 from __future__ import annotations
@@ -15,7 +19,7 @@ DEFAULT_TESSERACT = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
 
 def _state_home() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    return Path.home() / "Documents"
 
 
 def _dir(env: str, default: Path) -> Path:

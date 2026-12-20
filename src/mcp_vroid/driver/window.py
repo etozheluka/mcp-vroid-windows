@@ -125,11 +125,12 @@ def window_rect(hwnd) -> tuple[int, int, int, int]:
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
-def monitor_rect(hwnd) -> tuple[int, int, int, int]:
-    """(x, y, w, h) of the monitor the window is (mostly) on."""
+def monitor_rect(hwnd, work: bool = False) -> tuple[int, int, int, int]:
+    """(x, y, w, h) of the monitor the window is (mostly) on; `work` leaves
+    out the taskbar."""
     mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
     user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(mi))
-    r = mi.rcMonitor
+    r = mi.rcWork if work else mi.rcMonitor
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
@@ -319,20 +320,40 @@ def focus(win: Window | None = None) -> Window:
     return find_window() or win
 
 
-def maximize(win: Window | None = None) -> Window:
-    """Maximise so geometry - and every coordinate read off a capture - is
-    stable across runs."""
+def split_rect(work: tuple[int, int, int, int], side: str,
+               frac: float) -> tuple[int, int, int, int]:
+    """The `frac` share of a work area on `side` ('left' or 'right')."""
+    x, y, w, h = work
+    ww = int(w * frac)
+    return (x if side == "left" else x + w - ww, y, ww, h)
+
+
+def place(win: Window | None = None) -> Window:
+    """Give VRoid a stable geometry, so every coordinate read off a capture
+    stays valid: maximised by default, or one side of the screen with
+    MCP_VROID_PLACE=left|right (share MCP_VROID_SPLIT, default 0.6) so the
+    rest of the screen stays visible."""
     win = focus(win)
-    if not win.maximized:
-        user32.ShowWindow(win.hwnd, 3)  # SW_MAXIMIZE
+    side = os.environ.get("MCP_VROID_PLACE", "max").lower()
+    if side not in ("left", "right"):
+        if not win.maximized:
+            user32.ShowWindow(win.hwnd, 3)  # SW_MAXIMIZE
+            time.sleep(0.6)
+        return find_window() or win
+    want = split_rect(monitor_rect(win.hwnd, work=True), side,
+                      float(os.environ.get("MCP_VROID_SPLIT", "0.6")))
+    if win.maximized:
+        user32.ShowWindow(win.hwnd, 9)  # SW_RESTORE
+    if window_rect(win.hwnd) != want:
+        user32.SetWindowPos(win.hwnd, 0, *want, 0x0004)  # NOZORDER
         time.sleep(0.6)
     return find_window() or win
 
 
 def prepare(timeout: float = 240.0) -> Window:
-    """Launch if needed, bring on-screen, focus, maximise, check focus."""
+    """Launch if needed, bring on-screen, focus, place, check focus."""
     win = launch_and_wait(timeout)
     bring_on_screen(win)
-    win = maximize(win)
+    win = place(win)
     assert_vroid_focused()
     return win

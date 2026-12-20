@@ -77,8 +77,10 @@ Optional environment variables:
 | var | default | meaning |
 |---|---|---|
 | `MCP_VROID_TESSERACT` | `C:\Program Files\Tesseract-OCR\tesseract.exe`, then `PATH` | tesseract.exe |
-| `MCP_VROID_CAPTURES` | `%LOCALAPPDATA%\mcp-vroid\captures` | where screenshots are written |
-| `MCP_VROID_OUT` | `%LOCALAPPDATA%\mcp-vroid\out` | default dir for exports/saves |
+| `MCP_VROID_CAPTURES` | `Documents\mcp-vroid\captures` | where screenshots are written |
+| `MCP_VROID_OUT` | `Documents\mcp-vroid\out` | default dir for exports/saves |
+| `MCP_VROID_PLACE` | `max` | `max` maximises VRoid; `left` / `right` puts it on one side so the rest of the screen (your MCP client) stays visible |
+| `MCP_VROID_SPLIT` | `0.6` | share of the screen VRoid gets with `left` / `right` |
 | `MCP_VROID_MAX_OPS` | `3000` | input operations allowed per `vroid_launch` |
 | `MCP_VROID_MAX_IMAGE_PX` | `1600` | longest edge of images sent to the client (0 = never downscale) |
 
@@ -88,7 +90,7 @@ The same 18 tools as upstream.
 
 | tool | what it does |
 |---|---|
-| `vroid_launch(restart=false, timeout=240)` | Start VRoid via `steam://rungameid/1486350` if needed, move it on-screen if it opened off every monitor, focus + maximise it, remember the window that was in front, reset the op cap. `restart=true` kills VRoid first — unsaved work is lost. |
+| `vroid_launch(restart=false, timeout=240)` | Start VRoid via `steam://rungameid/1486350` if needed, move it on-screen if it opened off every monitor, focus + maximise it (or put it on one side, `MCP_VROID_PLACE`), remember the window that was in front, reset the op cap. `restart=true` kills VRoid first — unsaved work is lost. |
 | `vroid_status()` | Window present/focused/title/exe/geometry, the foreground window, open VRoid dialogs, ops used, whether tesseract is found. Read-only. |
 | `vroid_release()` | Bring back the window that was in front before. VRoid keeps running. |
 | `vroid_screenshot(region?, tag?, whole_screen?, full_resolution?)` | Capture the window (or VRoid's whole monitor, for the Save As dialog). |
@@ -161,6 +163,7 @@ VRoid 2.14.0 at 2560×1440 fullscreen.
 
 ## Limitations
 
+* **Split screen.** VRoid's side panels keep a fixed pixel width, so anchors are measured from the edge each widget hugs; the window must still be wide enough for both panels and a viewport (about 1300 px).
 * **Calibration.** The fractional anchors (toolbar icons, rails, value boxes)
   and a few fixed pixel crops were measured upstream on a fullscreen Linux
   capture. Here the capture is the maximised window's client area, so expect
