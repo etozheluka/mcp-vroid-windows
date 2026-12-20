@@ -1,29 +1,72 @@
-"""Pointer + keyboard injection.
+"""Pointer + keyboard injection with Win32 SendInput (ctypes).
 
-Pointer: a small C helper (native/vpointer) speaking
-zwlr_virtual_pointer_unstable_v1 to Hyprland. ydotool is not installed here
-and /dev/uinput is root-only (0600 root:root), so evdev injection would need
-sudo/a udev rule; the Wayland protocol needs neither.
+Mouse moves are absolute over the whole virtual desktop, so multi-monitor
+setups work. Text is typed as Unicode (KEYEVENTF_UNICODE), which ignores the
+keyboard layout and stays out of the IME's way; named keys and shortcuts are
+real virtual-key presses.
 
-Keyboard and wheel: X11 XTEST through Xwayland (`wtype` sends a throwaway
-keymap that this Proton client mis-reads). Both go to whatever window has
-focus, so every call re-checks that VRoid is focused first.
+Unity quirks handled here (documented by the macOS harness and others):
+* clicks shorter than ~90 ms are dropped, so the button is held 100 ms;
+* Ctrl+A does not select inside Unity text fields, so clear_field() uses
+  End + Backspace instead.
 
-All public coordinates are *window-relative layout units* unless you pass
-space="layout" or space="image" (image needs the Shot's scale).
+Every input re-checks that VRoid owns the foreground window, and counts
+against an operation cap (MCP_VROID_MAX_OPS, default 3000 per launch).
+
+All public coordinates are *window-relative* px unless you pass
+space="layout" (absolute screen px) or space="image" (needs the Shot).
 """
 from __future__ import annotations
 
-import subprocess
+import ctypes
+import os
 import time
+from ctypes import wintypes as wt
 
 from . import window as W
-from .paths import VPOINTER
 
+user32 = W.user32
+
+ULONG_PTR = ctypes.c_size_t
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wt.DWORD), ("wParamL", wt.WORD), ("wParamH", wt.WORD)]
+
+
+class _U(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wt.DWORD), ("u", _U)]
+
+
+user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wt.UINT
+
+MOVE, ABSOLUTE, VIRTUALDESK = 0x0001, 0x8000, 0x4000
+WHEEL, HWHEEL = 0x0800, 0x1000
+BUTTON_FLAGS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010),
+                "middle": (0x0020, 0x0040)}
 BUTTONS = {"left": "left", "right": "right", "middle": "middle",
            1: "left", 2: "middle", 3: "right"}
+KEYUP, UNICODE, EXTENDED = 0x0002, 0x0004, 0x0001
 
-_SAFE = True   # module-level guard: verify VRoid focus before every action
+CLICK_HOLD = 0.10       # Unity drops clicks shorter than ~90 ms
+_SAFE = True            # verify VRoid focus before every action
+MAX_OPS = int(os.environ.get("MCP_VROID_MAX_OPS", "3000"))
+_ops = 0
 
 
 def set_safety(on: bool) -> None:
@@ -31,27 +74,52 @@ def set_safety(on: bool) -> None:
     _SAFE = on
 
 
+def reset_ops() -> None:
+    global _ops
+    _ops = 0
+
+
+def ops_used() -> int:
+    return _ops
+
+
 def _guard() -> None:
-    if not _SAFE:
-        return
-    if not W.is_vroid_focused() and W.dismiss_screensaver():
-        W.focus()
-    W.assert_vroid_focused()
-
-
-def _layout_extent() -> tuple[int, int]:
-    mon = W.hyprctl_json("monitors")[0]
-    scale = float(mon.get("scale", 1.0))
-    return int(round(mon["width"] / scale)), int(round(mon["height"] / scale))
-
-
-def _run_pointer(script: str) -> None:
-    if not VPOINTER.exists():
+    global _ops
+    if _ops >= MAX_OPS:
         raise RuntimeError(
-            f"{VPOINTER} missing - run native/build.sh")
-    w, h = _layout_extent()
-    subprocess.run([str(VPOINTER), "-W", str(w), "-H", str(h)],
-                   input=script, text=True, check=True, capture_output=True)
+            f"operation cap reached ({MAX_OPS} inputs since vroid_launch); "
+            "call vroid_launch again to reset it, or raise MCP_VROID_MAX_OPS")
+    _ops += 1
+    if _SAFE:
+        W.assert_vroid_focused()
+
+
+def _send(*inputs: INPUT) -> None:
+    arr = (INPUT * len(inputs))(*inputs)
+    if user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)) != len(inputs):
+        raise OSError(ctypes.get_last_error(), "SendInput was blocked "
+                      "(UIPI: is VRoid running as administrator?)")
+
+
+def _mouse(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
+    return INPUT(type=0, u=_U(mi=MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0)))
+
+
+def _key(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
+    return INPUT(type=1, u=_U(ki=KEYBDINPUT(vk, scan, flags, 0, 0)))
+
+
+def to_absolute(x: float, y: float,
+                vs: tuple[int, int, int, int]) -> tuple[int, int]:
+    """Screen pixel -> SendInput's 0..65535 virtual-desktop units.
+
+    Windows maps back with floor(n * width / 65536), so aim at the middle
+    of the target pixel's band to land exactly on it.
+    """
+    vx, vy, vw, vh = vs
+    nx = ((round(x) - vx) * 65536 + 32768) // vw
+    ny = ((round(y) - vy) * 65536 + 32768) // vh
+    return min(max(nx, 0), 65535), min(max(ny, 0), 65535)
 
 
 def _resolve(x: float, y: float, space: str, shot=None) -> tuple[float, float]:
@@ -67,30 +135,42 @@ def _resolve(x: float, y: float, space: str, shot=None) -> tuple[float, float]:
     return win.to_layout(x, y)
 
 
+def _cursor() -> tuple[int, int]:
+    p = wt.POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    return p.x, p.y
+
+
+def _move_abs(x: float, y: float) -> None:
+    nx, ny = to_absolute(x, y, W.virtual_screen())
+    _send(_mouse(MOVE | ABSOLUTE | VIRTUALDESK, nx, ny))
+
+
+def _glide(x: float, y: float, steps: int, pause: float) -> None:
+    cx, cy = _cursor()
+    for i in range(1, steps + 1):
+        t = i / steps
+        _move_abs(cx + (x - cx) * t, cy + (y - cy) * t)
+        time.sleep(pause)
+
+
 # --- pointer ----------------------------------------------------------------
 
 def move(x: float, y: float, space: str = "window", shot=None) -> None:
-    lx, ly = _resolve(x, y, space, shot)
-    _run_pointer(f"move {lx:.0f} {ly:.0f}\n")
+    _move_abs(*_resolve(x, y, space, shot))
 
 
 def click(x: float, y: float, button: str = "left", space: str = "window",
           shot=None, settle: float = 0.35, moves: int = 3) -> None:
-    """Move (in a few steps, so hover states fire) then click."""
+    """Glide (so hover states fire), then press, hold ~100 ms, release."""
     _guard()
     lx, ly = _resolve(x, y, space, shot)
-    cur = W.hyprctl("cursorpos").strip().split(",")
-    try:
-        cx, cy = float(cur[0]), float(cur[1])
-    except (ValueError, IndexError):
-        cx, cy = lx, ly
-    lines = []
-    for i in range(1, moves + 1):
-        t = i / moves
-        lines.append(f"move {cx + (lx - cx) * t:.0f} {cy + (ly - cy) * t:.0f}")
-        lines.append("sleep 12")
-    lines += ["sleep 60", f"click {BUTTONS.get(button, 'left')}"]
-    _run_pointer("\n".join(lines) + "\n")
+    _glide(lx, ly, moves, 0.012)
+    time.sleep(0.06)
+    down, up = BUTTON_FLAGS[BUTTONS.get(button, "left")]
+    _send(_mouse(down))
+    time.sleep(CLICK_HOLD)
+    _send(_mouse(up))
     time.sleep(settle)
 
 
@@ -107,206 +187,122 @@ def drag(x1: float, y1: float, x2: float, y2: float, button: str = "left",
     _guard()
     ax, ay = _resolve(x1, y1, space, shot)
     bx, by = _resolve(x2, y2, space, shot)
-    b = BUTTONS.get(button, "left")
-    lines = [f"move {ax:.0f} {ay:.0f}", "sleep 120", f"down {b}", "sleep 120"]
-    for i in range(1, steps + 1):
-        t = i / steps
-        lines.append(f"move {ax + (bx - ax) * t:.0f} {ay + (by - ay) * t:.0f}")
-        lines.append("sleep 16")
-    lines += ["sleep 150", f"up {b}"]
-    _run_pointer("\n".join(lines) + "\n")
+    down, up = BUTTON_FLAGS[BUTTONS.get(button, "left")]
+    _move_abs(ax, ay)
+    time.sleep(0.12)
+    _send(_mouse(down))
+    time.sleep(0.12)
+    _glide(bx, by, steps, 0.016)
+    time.sleep(0.15)
+    _send(_mouse(up))
     time.sleep(settle)
 
 
-def scroll(ticks: int, x: float | None = None, y: float | None = None,
-           space: str = "window", shot=None, settle: float = 0.3,
-           backend: str = "x11") -> None:
-    """Wheel scroll. Negative = up/away, positive = down.
-
-    Default backend is XTEST buttons 4/5: VRoid (a Proton/XWayland client)
-    ignores zwlr_virtual_pointer axis events but honours X button events.
-    """
+def _wheel(flag: int, ticks: int, x, y, space, shot, settle) -> None:
     _guard()
     if x is not None and y is not None:
         move(x, y, space, shot)
         time.sleep(0.2)
-    if backend == "x11":
-        from Xlib import X
-        from Xlib.ext import xtest
-        d = _display()
-        btn = 5 if ticks > 0 else 4
-        for _ in range(abs(ticks)):
-            xtest.fake_input(d, X.ButtonPress, btn); d.sync()
-            xtest.fake_input(d, X.ButtonRelease, btn); d.sync()
-            time.sleep(0.07)
-    else:
-        step = 1 if ticks > 0 else -1
-        lines = []
-        for _ in range(abs(ticks)):
-            lines += [f"scroll {step}", "sleep 45"]
-        _run_pointer("\n".join(lines) + "\n")
-    time.sleep(settle)
-
-
-def hscroll(ticks: int, x: float | None = None, y: float | None = None,
-            space: str = "window", shot=None, settle: float = 0.3) -> None:
-    """Horizontal wheel (XTEST buttons 6/7). Negative = left, positive = right.
-
-    Rarely useful in VRoid - the panels only scroll vertically - but the
-    export screen's wide accordions and the Wine file list accept it.
-    """
-    _guard()
-    if x is not None and y is not None:
-        move(x, y, space, shot)
-        time.sleep(0.2)
-    from Xlib import X
-    from Xlib.ext import xtest
-    d = _display()
-    btn = 7 if ticks > 0 else 6
     for _ in range(abs(ticks)):
-        xtest.fake_input(d, X.ButtonPress, btn); d.sync()
-        xtest.fake_input(d, X.ButtonRelease, btn); d.sync()
+        _send(_mouse(flag, data=(120 if ticks > 0 else -120)))
         time.sleep(0.07)
     time.sleep(settle)
 
 
+def scroll(ticks: int, x: float | None = None, y: float | None = None,
+           space: str = "window", shot=None, settle: float = 0.3) -> None:
+    """Wheel scroll. Negative = up/away, positive = down."""
+    _wheel(WHEEL, -ticks, x, y, space, shot, settle)   # Windows: +120 is up
+
+
+def hscroll(ticks: int, x: float | None = None, y: float | None = None,
+            space: str = "window", shot=None, settle: float = 0.3) -> None:
+    """Horizontal wheel. Negative = left, positive = right."""
+    _wheel(HWHEEL, ticks, x, y, space, shot, settle)
+
+
 # --- keyboard ---------------------------------------------------------------
-#
-# wtype (zwp_virtual_keyboard) does NOT work against this app: VRoid runs
-# under Proton/XWayland and the X server keeps a stale copy of wtype's
-# throwaway keymap, so "SpikeAvatar" arrives as a single "1". XTEST through
-# Xwayland uses the real keymap and lands correctly, so keyboard input goes
-# over X11 while the pointer stays on the Wayland virtual-pointer protocol.
 
-_XK_ALIASES = {
-    "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
-    "tab": "Tab", "backspace": "BackSpace", "delete": "Delete",
-    "space": "space", "up": "Up", "down": "Down", "left": "Left",
-    "right": "Right", "home": "Home", "end": "End", "pageup": "Prior",
-    "pagedown": "Next", "ctrl": "Control_L", "control": "Control_L",
-    "shift": "Shift_L", "alt": "Alt_L", "super": "Super_L", "meta": "Super_L",
+VK = {
+    "return": 0x0D, "enter": 0x0D, "escape": 0x1B, "esc": 0x1B, "tab": 0x09,
+    "backspace": 0x08, "delete": 0x2E, "insert": 0x2D, "space": 0x20,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "prior": 0x21,
+    "pagedown": 0x22, "next": 0x22,
+    "ctrl": 0x11, "control": 0x11, "control_l": 0x11, "shift": 0x10,
+    "shift_l": 0x10, "alt": 0x12, "alt_l": 0x12, "super": 0x5B, "win": 0x5B,
+    "meta": 0x5B, "super_l": 0x5B,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
 }
-
-_dpy = None
-
-
-def _display():
-    global _dpy
-    if _dpy is None:
-        import os
-        from Xlib import display
-        os.environ.setdefault("DISPLAY", ":0")
-        _dpy = display.Display(os.environ["DISPLAY"])
-    return _dpy
+_EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
 
 
-def _keysym(name: str) -> int:
-    from Xlib import XK
-    name = _XK_ALIASES.get(name.lower(), name)
-    ks = XK.string_to_keysym(name)
-    if ks == 0 and len(name) == 1:
-        ks = ord(name)
-        if ks > 0x7F:  # unicode keysym encoding
-            ks += 0x01000000
-    return ks
+def vk_for(name: str) -> tuple[int, bool]:
+    """(virtual-key, needs_shift) for a key name ('Return', 'a', '#', 'F5')."""
+    low = name.lower()
+    if low in VK:
+        return VK[low], False
+    if len(name) == 1:
+        if name.isalnum() and name.isascii():
+            return ord(name.upper()), False
+        r = user32.VkKeyScanW(ord(name))
+        if r != -1 and r & 0xFF != 0xFF:
+            return r & 0xFF, bool(r & 0x100)
+    raise ValueError(f"no virtual key for {name!r}")
 
 
-def _keycode(ks: int) -> tuple[int, bool]:
-    """(keycode, needs_shift) for a keysym on the *current* layout."""
-    d = _display()
-    code = d.keysym_to_keycode(ks)
-    if code == 0:
-        return 0, False
-    # is it the shifted level?
-    try:
-        base = d.keycode_to_keysym(code, 0)
-    except Exception:
-        base = ks
-    return code, base != ks
+def _vk_input(vk: int, up: bool) -> INPUT:
+    flags = (KEYUP if up else 0) | (EXTENDED if vk in _EXTENDED_VKS else 0)
+    return _key(vk=vk, flags=flags)
 
 
-def _tap(code: int, mods: list[int], hold: float = 0.02) -> None:
-    from Xlib import X
-    from Xlib.ext import xtest
-    d = _display()
+def _tap(vk: int, mods: list[int], hold: float = 0.03) -> None:
     for m in mods:
-        xtest.fake_input(d, X.KeyPress, m)
-    d.sync()
-    xtest.fake_input(d, X.KeyPress, code)
-    d.sync()
+        _send(_vk_input(m, False))
+    _send(_vk_input(vk, False))
     time.sleep(hold)
-    xtest.fake_input(d, X.KeyRelease, code)
-    d.sync()
+    _send(_vk_input(vk, True))
     for m in reversed(mods):
-        xtest.fake_input(d, X.KeyRelease, m)
-    d.sync()
-
-
-def _remap_spare(ks: int) -> int:
-    """Bind a keysym the layout lacks onto a scratch keycode."""
-    d = _display()
-    code = 250  # high, unused on a normal xkb map
-    d.change_keyboard_mapping(code, [[ks, ks, ks, ks]])
-    d.sync()
-    time.sleep(0.03)
-    return code
+        _send(_vk_input(m, True))
 
 
 def type_text(text: str, delay_ms: int = 22) -> None:
-    """Type a literal string into the focused widget (XTEST)."""
+    """Type a literal string into the focused widget as Unicode keystrokes."""
     _guard()
-    d = _display()
-    shift = d.keysym_to_keycode(_keysym("Shift_L"))
-    spare_used = False
     for ch in text:
         if ch == "\n":
-            key("Return")
-            continue
-        ks = _keysym(ch)
-        code, need_shift = _keycode(ks)
-        if code == 0:
-            code, need_shift, spare_used = _remap_spare(ks), False, True
-        _tap(code, [shift] if need_shift else [])
+            _tap(VK["return"], [])
+        else:
+            units = ch.encode("utf-16-le")
+            codes = [int.from_bytes(units[i:i + 2], "little")
+                     for i in range(0, len(units), 2)]
+            _send(*[_key(scan=c, flags=UNICODE) for c in codes])
+            _send(*[_key(scan=c, flags=UNICODE | KEYUP) for c in codes])
         time.sleep(delay_ms / 1000.0)
-    if spare_used:
-        d.change_keyboard_mapping(250, [[0, 0, 0, 0]])
-        d.sync()
     time.sleep(0.15)
 
 
 def key(name: str, mods: list[str] | None = None, times: int = 1) -> None:
     """Press a named key: Return, Escape, Tab, BackSpace, a, ... with mods."""
     _guard()
-    d = _display()
-    ks = _keysym(name)
-    code, need_shift = _keycode(ks)
-    if code == 0:
-        raise ValueError(f"no keycode for {name!r}")
-    mod_codes = [d.keysym_to_keycode(_keysym(m)) for m in (mods or [])]
-    if need_shift:
-        mod_codes.append(d.keysym_to_keycode(_keysym("Shift_L")))
+    vk, need_shift = vk_for(name)
+    mod_vks = [vk_for(m)[0] for m in (mods or [])]
+    if need_shift and VK["shift"] not in mod_vks:
+        mod_vks.append(VK["shift"])
     for _ in range(times):
-        _tap(code, mod_codes)
+        _tap(vk, mod_vks)
         time.sleep(0.06)
     time.sleep(0.12)
 
 
-def clear_field() -> None:
-    """Select-all + delete in the focused text field."""
-    key("a", mods=["ctrl"])
-    key("BackSpace")
+def clear_field(max_chars: int = 32) -> None:
+    """Empty the focused text field. Ctrl+A does not select in Unity fields,
+    so go to the end and backspace over everything."""
+    key("End")
+    key("BackSpace", times=max_chars)
 
 
 def hotkey(combo: str) -> None:
     """'ctrl+shift+s' -> modifier-held keypress."""
     *mods, k = combo.split("+")
     key(k, mods=mods)
-
-
-def x_focus_ok() -> bool:
-    """True when the X input focus is on the VRoid window."""
-    try:
-        name = _display().get_input_focus().focus.get_wm_name() or ""
-    except Exception:
-        return False
-    return "vroid" in name.lower()

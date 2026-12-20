@@ -13,10 +13,12 @@ from . import input as I
 from . import locate as L
 from . import window as W
 from .capture import Shot
-from .paths import OUT
+from .paths import OUT, check_glb, new_file
 
 # Anchors expressed as fractions of the captured window, so they survive a
-# different monitor/scale. Measured on 2560x1440 (Hyprland scale 1.25).
+# different monitor/scale. Measured upstream on a 2560x1440 fullscreen
+# capture; on Windows the capture is the maximised client area, so expect
+# small offsets (no title bar, taskbar excluded) until re-measured.
 F_CLOSE_X = (0.0090, 0.0160)      # top-left "x" that leaves a full-screen view
 F_EXPORT_ICON = (0.9625, 0.0160)  # share/upload icon in the editor toolbar
 F_PARAM_VALUE_X = 0.9785          # x of the numeric box on a Parameters row
@@ -238,12 +240,12 @@ def export_vrm(out_path: str | Path, avatar_name: str = "SpikeAvatar",
     """Walk the whole Export-as-VRM flow and return the written file.
 
     Editor toolbar -> "Export as VRM" -> Export -> VRM Settings (metadata,
-    required fields) -> Export -> Wine save dialog (type a Z:\\ path) -> Save.
+    required fields) -> Export -> Windows Save As dialog -> Save.
+
+    Refuses to start if the target already exists, and checks the written
+    file is a glTF 2.0 binary with a VRM extension before returning.
     """
-    out_path = Path(out_path).resolve()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists():
-        out_path.unlink()
+    out_path = new_file(out_path, ".vrm")
 
     s = shot("editor-before-export")
     _click_frac(s, *F_EXPORT_ICON)
@@ -304,6 +306,7 @@ def export_vrm(out_path: str | Path, avatar_name: str = "SpikeAvatar",
             time.sleep(2.0)
             if out_path.stat().st_size == size:
                 shot("export-done")
+                check_glb(out_path)
                 return out_path
         time.sleep(2.0)
     raise TimeoutError(f"{out_path} was never written")
@@ -363,68 +366,67 @@ def _fill_vrm_settings(avatar_name: str, creators: str) -> None:
                 f"{word} field did not take {text!r} - see {s.path}")
 
 
-def to_wine_path(p: str | Path) -> str:
-    r"""/home/you/x -> Z:\home\you\x  (the Proton prefix maps Z:\ to /)."""
-    return "Z:" + str(Path(p).resolve()).replace("/", "\\")
+FILENAME_COMBO_ID = 0x47C   # cmb13: the "File name:" box of the Save As dialog
+IDOK = 1
+
+
+def _filename_edit(dlg: int) -> int | None:
+    """The Edit control inside the dialog's "File name:" combo box."""
+    kids = W.child_windows(dlg)
+    combos = [h for h in kids if W.user32.GetDlgCtrlID(h) == FILENAME_COMBO_ID]
+    for c in combos:
+        for h in W.child_windows(c):
+            if W._class(h) == "Edit":
+                return h
+    for h in kids:          # old-style dialog: the field is a bare edt1
+        if W._class(h) == "Edit" and W.user32.GetDlgCtrlID(h) == 0x480:
+            return h
+    return None
 
 
 def _save_dialog(out_path: Path, timeout: float = 60.0) -> None:
-    """Type the Windows path into Wine's Save dialog and confirm.
+    """Fill the native Windows Save As dialog with `out_path` and confirm.
 
-    The dialog opens with the file-name field focused and its text selected,
-    so typing replaces it; no click needed in the common case.
+    The file name is set with WM_SETTEXT and read back with WM_GETTEXT, so
+    there is no OCR and no typo; Save is pressed with BM_CLICK. If the field
+    cannot be found, falls back to typing (the dialog opens with the name
+    field focused and selected) and Return.
     """
-    win = None
+    dlg = None
     deadline = time.time() + timeout
     while time.time() < deadline:
-        win = _save_dialog_window()
-        if win:
+        found = W.dialogs()
+        if found:
+            dlg = found[0]
             break
         time.sleep(1.0)
-    if win is None:
-        raise RuntimeError("Wine save dialog never appeared")
+    if dlg is None:
+        raise RuntimeError("Save As dialog never appeared")
     time.sleep(1.0)
 
-    wine_path = to_wine_path(out_path)
-    I.type_text(wine_path)
-    time.sleep(0.5)
-    s = C.grab_screen("save-dialog")
-    if not L.find_text(s, out_path.stem, region=(0, 0, int(s.image.width * 0.4),
-                                                 int(s.image.height * 0.3))):
-        # focus was elsewhere: click the File name box, then retype
-        m = L.find_text(s, "name", region=(0, 0, int(s.image.width * 0.4),
-                                           int(s.image.height * 0.3)))
-        if m is None:
-            raise RuntimeError("save dialog has no 'File name:' field")
-        I.click(m.center[0] + int(s.image.width * 0.065), m.center[1],
-                space="image", shot=s)
-        I.clear_field()
-        I.type_text(wine_path)
-        time.sleep(0.5)
-        s = C.grab_screen("save-dialog-retyped")
-
-    # Return activates the dialog's default button. Clicking is the fallback,
-    # and it must pick the *rightmost* "Save": the "Save in:" label at the top
-    # left matches the same needle and swallows the click.
-    I.key("Return")
+    target = str(out_path)
+    edit = _filename_edit(dlg)
+    if edit:
+        W.set_text(edit, target)
+        got = W.get_text(edit)
+        if got != target:
+            raise RuntimeError(f"file name field reads {got!r}, expected {target!r}")
+        ok = W.user32.GetDlgItem(dlg, IDOK)
+        if not ok:
+            raise RuntimeError("Save As dialog has no Save button")
+        W.user32.PostMessageW(ok, 0x00F5, 0, 0)  # BM_CLICK
+    else:
+        W.focus_hwnd(dlg)
+        I.type_text(target)
+        I.key("Return")
     time.sleep(2.0)
-    if _save_dialog_window() is not None:
+
+    left = W.dialogs()
+    if left:
         s = C.grab_screen("save-dialog-still-open")
-        hits = L.find_text(s, "Save", all_matches=True,
-                           region=(0, 0, int(s.image.width * 0.4),
-                                   int(s.image.height * 0.3)))
-        button = max(hits, key=lambda h: h.left) if hits else None
-        if button is None:
-            raise RuntimeError(f"save dialog has no Save button; see {s.path}")
-        I.click(*button.center, space="image", shot=s)
-        time.sleep(2.0)
-
-
-def _save_dialog_window():
-    for c in W.hyprctl_json("clients"):
-        if (c.get("title") or "").strip().lower() in ("export", "save as", "save"):
-            return c
-    return None
+        raise RuntimeError(
+            f"a dialog is still open after Save ({W.describe(left[0])}) - an "
+            f"error or confirm prompt? See {s.path}")
 
 
 def default_out() -> Path:
@@ -678,16 +680,9 @@ def select_none_preset() -> Shot:
 
 
 def save_project_as(out_path: str | Path, timeout: float = 60.0) -> Path:
-    """Save As (Ctrl+Shift+S) into an explicit .vroid path via the Wine dialog.
-
-    Same dialog as the VRM export, so the same rules apply: the file-name
-    field opens focused with its contents selected, a Windows path (Z:\\...)
-    goes straight in, and Return fires the default button.
-    """
-    out_path = Path(out_path).resolve()
-    if out_path.suffix.lower() != ".vroid":
-        out_path = out_path.with_suffix(".vroid")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    """Save As (Ctrl+Shift+S) into an explicit .vroid path via the Windows
+    Save As dialog. Refuses if the target already exists."""
+    out_path = new_file(out_path, ".vroid")
     I.hotkey("ctrl+shift+s")
     time.sleep(1.5)
     _save_dialog(out_path, timeout=timeout)
@@ -705,8 +700,9 @@ def save_project_as(out_path: str | Path, timeout: float = 60.0) -> Path:
 
 def save_project() -> None:
     """Hamburger -> Save. Silent overwrite when the project already has a
-    file; the first ever save instead opens the Wine dialog (drive it like
-    export_vrm does)."""
+    file (that is VRoid's own save, the one overwrite this server allows);
+    the first ever save instead opens the Save As dialog (use
+    save_project_as)."""
     s = shot()
     I.click(int(29 * s.image.width / 2560), int(23 * s.image.height / 1440),
             space="image", shot=s)

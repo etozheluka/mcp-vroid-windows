@@ -4,6 +4,30 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [semantic versioning](https://semver.org/).
 
+## [Unreleased] — Windows port
+
+### Changed
+
+* Platform layer rewritten for Windows 10/11: Win32 window lookup, focus,
+  maximise and off-screen recovery; `PIL.ImageGrab` capture with per-monitor
+  DPI awareness; `SendInput` mouse, wheel, keys and Unicode text; launch via
+  `steam://rungameid/1486350`; the native Save As dialog is filled with
+  `WM_SETTEXT` and confirmed with `BM_CLICK`.
+* `vroid_release` refocuses the previously active window instead of a
+  Hyprland workspace.
+* Tesseract path is configurable (`MCP_VROID_TESSERACT`).
+
+### Added
+
+* Guards: no tool overwrites an existing file; input cap per launch
+  (`MCP_VROID_MAX_OPS`); exported files must be glTF 2.0 with a VRM
+  extension; clicks held 100 ms for Unity.
+* Offline tests (`tests/test_offline.py`).
+
+### Removed
+
+* `session_env.py`, `native/` (Wayland pointer helper), `python-xlib`.
+
 ## [0.1.0] — 2026-08-24
 
 First public release.

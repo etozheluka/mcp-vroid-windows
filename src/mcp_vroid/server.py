@@ -1,9 +1,9 @@
-"""MCP server (stdio) that drives VRoid Studio's GUI on Hyprland/Wayland.
+"""MCP server (stdio) that drives VRoid Studio's GUI on Windows.
 
 Every tool is a thin, well-described wrapper over `mcp_vroid.driver`, which
-does the actual see -> locate -> act loop: `grim` screenshots, tesseract OCR
-and cv2 blob/template matching to find widgets, a `zwlr_virtual_pointer_v1`
-client for the mouse and X11 XTEST for keys and the wheel.
+does the actual see -> locate -> act loop: Pillow ImageGrab screenshots,
+tesseract OCR and cv2 blob/template matching to find widgets, and Win32
+SendInput for the mouse, wheel and keyboard.
 
 Design notes for anyone reading the tool list:
 
@@ -13,16 +13,15 @@ Design notes for anyone reading the tool list:
   anything yourself.
 * Nothing types or clicks unless VRoid Studio is the focused window; the
   guard lives in the driver and every acting tool re-checks it.
-* The server parks VRoid on its own Hyprland workspace (9) and remembers the
-  workspace the user was on, so `vroid_release` can put them back.
+* The server remembers which window was in front before it took over, so
+  `vroid_release` can put it back. Input is capped per launch
+  (MCP_VROID_MAX_OPS) and no tool ever overwrites an existing file.
 """
 
 from __future__ import annotations
 
 import functools
 import os
-import shutil
-import subprocess
 import time
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -32,23 +31,18 @@ from mcp.server.mcpserver import Image, MCPServer
 from PIL import Image as PILImage
 from pydantic import BaseModel, Field
 
-from .session_env import ensure_session_env
-
-# Must happen before the driver modules resolve paths or shell out.
-_FILLED_ENV = ensure_session_env()
-
-from .driver import actions as A  # noqa: E402
-from .driver import capture as C  # noqa: E402
-from .driver import input as I  # noqa: E402
-from .driver import locate as L  # noqa: E402
-from .driver import window as W  # noqa: E402
-from .driver.paths import CAPTURES, OUT, VPOINTER  # noqa: E402
+from .driver import actions as A
+from .driver import capture as C
+from .driver import input as I
+from .driver import locate as L
+from .driver import window as W
+from .driver.paths import CAPTURES, OUT, check_glb, tesseract
 
 server = MCPServer(
     name="vroid",
     version="0.1.0",
     instructions=(
-        "Drives the VRoid Studio desktop app (Steam/Proton) on Hyprland by "
+        "Drives the VRoid Studio desktop app (Steam) on Windows by "
         "screenshotting it, locating widgets with OCR, and injecting real "
         "pointer/keyboard events.\n\n"
         "The working loop is: vroid_launch -> vroid_screenshot (LOOK at the "
@@ -58,7 +52,7 @@ server = MCPServer(
         "UI reflows, and modals (e.g. 'Close Hairstyle Editor') silently "
         "swallow clicks.\n\n"
         "All x/y values are image pixels of the most recent window capture "
-        "unless you pass space='layout'. Prefer the high-level tools "
+        "unless you pass space='layout' (screen px). Prefer the high-level tools "
         "(vroid_open_tab, vroid_set_slider, vroid_set_color, "
         "vroid_export_vrm) over raw clicks where they fit - they locate their "
         "own targets and verify the result."
@@ -67,10 +61,10 @@ server = MCPServer(
 
 
 # --------------------------------------------------------------------------
-# session state: which workspace the user was on before we took over
+# session state: which window was in front before we took over
 # --------------------------------------------------------------------------
 
-_prev_workspace: int | None = None
+_prev_foreground: int | None = None
 MAX_IMAGE_EDGE = int(os.environ.get("MCP_VROID_MAX_IMAGE_PX", "1600"))
 
 
@@ -83,8 +77,8 @@ def _require_window() -> W.Window:
     win = W.find_window()
     if win is None:
         raise RuntimeError(
-            "VRoid Studio is not running (no Hyprland window with class "
-            "steam_app_1486350 / title 'VRoid Studio ...'). Call vroid_launch "
+            "VRoid Studio is not running (no UnityWndClass window from "
+            "VRoidStudio.exe / titled 'VRoid Studio ...'). Call vroid_launch "
             "first."
         )
     return win
@@ -93,22 +87,26 @@ def _require_window() -> W.Window:
 def _ensure_ready() -> W.Window:
     """Focus VRoid the way the driver expects before any input is injected.
 
-    Parks the window on workspace 9, remembers the workspace the user was on
-    (once, so vroid_release can restore it), switches there, focuses and
-    fullscreens so window geometry is stable, and closes an idle screensaver
-    overlay if one grabbed the session. Raises if VRoid is not running or
-    cannot be focused - it never types into somebody else's window.
+    Remembers the window that was in front (once, so vroid_release can
+    restore it), moves VRoid onto a monitor if it opened off-screen, focuses
+    and maximises it so geometry is stable. Leaves VRoid's own dialogs (Save
+    As) in front. Raises if VRoid is not running or cannot be focused - it
+    never types into somebody else's window.
     """
-    global _prev_workspace
+    _remember_foreground()
     win = _require_window()
-    W.dismiss_screensaver()
-    W.park(win)
-    prev = W.enter()
-    if _prev_workspace is None and prev != W.WORKSPACE:
-        _prev_workspace = prev
-    win = W.fullscreen(win)
+    W.bring_on_screen(win)
+    if not W.dialogs():
+        win = W.maximize(win)
     W.assert_vroid_focused()
     return win
+
+
+def _remember_foreground() -> None:
+    global _prev_foreground
+    fg = W.foreground()
+    if _prev_foreground is None and fg and not W.is_vroid_focused():
+        _prev_foreground = fg
 
 
 def _win_dict(win: W.Window | None) -> dict[str, Any]:
@@ -116,13 +114,14 @@ def _win_dict(win: W.Window | None) -> dict[str, Any]:
         return {"present": False}
     return {
         "present": True,
-        "address": win.address,
+        "hwnd": win.address,
         "class": win.cls,
         "title": win.title,
-        "workspace": win.workspace,
-        "fullscreen": win.fullscreen,
+        "exe": win.exe,
+        "pid": win.pid,
+        "maximized": win.maximized,
         "focused": win.focused,
-        "geometry_layout": {"x": win.x, "y": win.y, "w": win.w, "h": win.h},
+        "client_area_screen_px": {"x": win.x, "y": win.y, "w": win.w, "h": win.h},
     }
 
 
@@ -182,33 +181,32 @@ async def vroid_launch(
         float, Field(description="Seconds to wait for the window to appear.")
     ] = 240.0,
 ) -> dict[str, Any]:
-    """Start VRoid Studio (Steam appid 1486350, Proton) and take control of it.
+    """Start VRoid Studio (Steam appid 1486350) and take control of it.
 
     Idempotent: if the window already exists it is reused, not relaunched.
-    Then the window is parked on Hyprland workspace 9, the workspace the user
-    was on is remembered (vroid_release puts them back), and the window is
-    focused and fullscreened so its geometry - and therefore every coordinate
-    you will read off a screenshot - is stable.
+    The window that was in front is remembered (vroid_release puts it back),
+    VRoid is moved on-screen if needed, focused and maximised so its geometry
+    - and therefore every coordinate you will read off a screenshot - is
+    stable. Also resets the per-launch input cap (MCP_VROID_MAX_OPS).
 
-    Cold start over Proton takes 30-90 s; the call blocks until the window is
+    Cold start takes 20-90 s; the call blocks until the window is
     up. It does NOT wait for the start screen to finish drawing, so take a
     vroid_screenshot and look before clicking anything.
     """
 
     def work() -> dict[str, Any]:
-        global _prev_workspace
+        _remember_foreground()
         if restart and W.find_window():
-            subprocess.run(["pkill", "-f", "VRoidStudio.exe"],
-                           capture_output=True)
+            W.kill()
             time.sleep(5)
-        win, prev = W.prepare(timeout)
-        if _prev_workspace is None and prev != W.WORKSPACE:
-            _prev_workspace = prev
+        win = W.prepare(timeout)
+        I.reset_ops()
         return {
             **_win_dict(win),
             "restarted": bool(restart),
-            "driving_workspace": W.WORKSPACE,
-            "previous_workspace": _prev_workspace,
+            "previous_foreground": (W.describe(_prev_foreground)
+                                    if _prev_foreground else None),
+            "max_ops": I.MAX_OPS,
             "captures_dir": str(CAPTURES),
         }
 
@@ -224,8 +222,9 @@ async def vroid_status() -> dict[str, Any]:
     every acting tool will refuse until vroid_launch (or any acting tool's own
     focus step) takes the window back.
 
-    Also reports whether the external helpers this server needs are present:
-    the vpointer binary (built by native/build.sh), grim, tesseract, hyprctl.
+    Also reports whether tesseract.exe is where the server expects it
+    (MCP_VROID_TESSERACT, default the UB-Mannheim install path) and how many
+    of this launch's input operations are used.
     """
 
     def work() -> dict[str, Any]:
@@ -233,24 +232,19 @@ async def vroid_status() -> dict[str, Any]:
         out: dict[str, Any] = {
             "window": _win_dict(win),
             "focused": W.is_vroid_focused(),
-            "active_workspace": W.active_workspace(),
-            "driving_workspace": W.WORKSPACE,
-            "previous_workspace": _prev_workspace,
+            "foreground": W.describe(W.foreground()),
+            "previous_foreground": (W.describe(_prev_foreground)
+                                    if _prev_foreground else None),
+            "open_dialogs": [W.describe(h) for h in W.dialogs()],
+            "ops_used": I.ops_used(),
+            "max_ops": I.MAX_OPS,
             "captures_dir": str(CAPTURES),
             "out_dir": str(OUT),
-            "recovered_session_env": _FILLED_ENV,
             "helpers": {
-                "vpointer": {"path": str(VPOINTER), "present": VPOINTER.exists()},
-                "grim": bool(shutil.which("grim")),
-                "tesseract": bool(shutil.which("tesseract")),
-                "hyprctl": bool(shutil.which("hyprctl")),
+                "tesseract": {"path": tesseract(),
+                              "present": Path(tesseract()).exists()},
             },
         }
-        if win is not None:
-            try:
-                out["capture_scale"] = C.output_scale()
-            except Exception:  # pragma: no cover - monitor query is best effort
-                pass
         return out
 
     return await _blocking(work)
@@ -258,20 +252,21 @@ async def vroid_status() -> dict[str, Any]:
 
 @server.tool()
 async def vroid_release() -> dict[str, Any]:
-    """Hand the desktop back: switch to the workspace the user was on before.
+    """Hand the desktop back: bring the window that was in front before
+    vroid_launch back to the front.
 
-    Leaves VRoid running on workspace 9. Call this when you are done with a
-    session, or before handing control back to the human.
+    Leaves VRoid running. Call this when you are done with a session, or
+    before handing control back to the human.
     """
 
     def work() -> dict[str, Any]:
-        global _prev_workspace
-        prev = _prev_workspace
-        if prev is not None:
-            W.leave(prev)
-            _prev_workspace = None
-        return {"restored_workspace": prev,
-                "active_workspace": W.active_workspace()}
+        global _prev_foreground
+        prev = _prev_foreground
+        restored = bool(prev and W.user32.IsWindow(prev) and W.focus_hwnd(prev))
+        _prev_foreground = None
+        return {"previous_foreground": W.describe(prev) if prev else None,
+                "restored": restored,
+                "foreground": W.describe(W.foreground())}
 
     return await _blocking(work)
 
@@ -293,9 +288,9 @@ async def vroid_screenshot(
     ] = "",
     whole_screen: Annotated[
         bool,
-        Field(description="Capture the whole output instead of just the VRoid "
-                          "window - needed for the Wine save/export dialog, "
-                          "which is a separate window."),
+        Field(description="Capture VRoid's whole monitor instead of just its "
+                          "window - needed for the Save As dialog, which is "
+                          "a separate window."),
     ] = False,
     full_resolution: Annotated[
         bool,
@@ -310,7 +305,7 @@ async def vroid_screenshot(
     it can be re-read later.
 
     Coordinate space: the reported `image_size` is the native capture size
-    (2560x1440 on the reference machine) and that is the space every other
+    (the maximised window's client area, in screen pixels) and that is the space every other
     tool means by `space="image"`. The transported image may be downscaled
     (`downscale` in the text block says by how much); if you read a coordinate
     off the picture by eye, divide it by that factor before clicking. Better:
@@ -334,8 +329,7 @@ async def vroid_screenshot(
         meta = {
             "path": str(shot.path),
             "image_size": {"w": native[0], "h": native[1]},
-            "origin_layout": {"x": shot.ox, "y": shot.oy},
-            "scale_image_px_per_layout_unit": shot.scale,
+            "origin_screen_px": {"x": shot.ox, "y": shot.oy},
             "downscale": round(factor, 4),
             "region": region.model_dump() if region else None,
             "whole_screen": whole_screen,
@@ -475,8 +469,8 @@ async def vroid_find_button(
 SPACE_DOC = (
     "'image' = pixels of a window capture (what vroid_screenshot / "
     "vroid_find_* report - the default, and almost always what you want); "
-    "'window' = Hyprland layout units relative to the window's top-left; "
-    "'layout' = absolute Hyprland layout units of the whole output."
+    "'window' = screen px relative to the window's client-area top-left; "
+    "'layout' = absolute screen px of the virtual desktop."
 )
 
 
@@ -500,14 +494,14 @@ async def vroid_click(
         bool, Field(description="Send two clicks (selects a word in a text box).")
     ] = False,
 ) -> dict[str, Any]:
-    """Click a point in the VRoid window with the real compositor cursor.
+    """Click a point in the VRoid window with the real cursor (SendInput).
 
     Refuses unless VRoid Studio is the focused window; it focuses the window
-    itself first (workspace 9, fullscreen) and raises rather than clicking
-    into somebody else's app.
+    itself first (maximised) and raises rather than clicking into somebody
+    else's app.
 
     The pointer glides to the target in a few steps so hover states fire, then
-    clicks and settles ~0.35 s. Coordinates must come from a CURRENT capture -
+    holds the button ~100 ms (Unity drops shorter clicks) and settles ~0.35 s. Coordinates must come from a CURRENT capture -
     take a fresh vroid_screenshot or vroid_find_text right before clicking,
     because panels reflow and modals move.
     """
@@ -583,11 +577,7 @@ async def vroid_scroll(
         Literal["image", "window", "layout"], Field(description=SPACE_DOC)
     ] = "image",
 ) -> dict[str, Any]:
-    """Wheel-scroll a panel or zoom the 3D viewport.
-
-    Sent as X11 button 4/5 (6/7 horizontally): VRoid is an XWayland client and
-    ignores Wayland virtual-pointer axis events, so this is the only wheel
-    that works on it.
+    """Wheel-scroll a panel or zoom the 3D viewport (SendInput wheel events).
 
     Long Parameters lists need this - a label that vroid_find_text cannot see
     is usually just below the fold. vroid_set_slider scrolls to its own row
@@ -622,9 +612,9 @@ async def vroid_type(
     """Type into whatever widget currently has keyboard focus.
 
     Click the field first (vroid_click) - this tool has no idea where the
-    caret is. Keystrokes go through X11 XTEST because the Wayland virtual
-    keyboard is mis-read by this Proton client (a whole string arrives as a
-    single character).
+    caret is. Characters are sent as Unicode keystrokes, so the keyboard
+    layout and IME do not matter. clear_first uses End + Backspace, because
+    Ctrl+A does not select inside Unity text fields.
 
     Always screenshot afterwards to confirm the text landed in the field you
     meant: VRoid's forms have several boxes with near-identical captions, and
@@ -648,14 +638,14 @@ async def vroid_key(
         str,
         Field(description="A key, optionally with modifiers, e.g. 'Return', "
                           "'Escape', 'Tab', 'BackSpace', 'ctrl+s', "
-                          "'ctrl+shift+s', 'ctrl+z'. Names follow X keysyms; "
-                          "'enter', 'esc', 'space', arrows are aliased."),
+                          "'ctrl+shift+s', 'ctrl+z'. Also Delete, Home, End, "
+                          "PageUp, PageDown, arrows, F1-F12, single characters."),
     ],
     times: Annotated[int, Field(description="Repeat count.")] = 1,
 ) -> dict[str, Any]:
     """Press a key combination in the focused VRoid widget.
 
-    Useful ones: Return confirms a value box or a Wine dialog's default
+    Useful ones: Return confirms a value box or a dialog's default
     button; ctrl+s saves the project; ctrl+shift+s is Save As; ctrl+z/ctrl+y
     undo/redo in the editor.
 
@@ -811,9 +801,10 @@ async def vroid_current_screen() -> dict[str, Any]:
 async def vroid_export_vrm(
     path: Annotated[
         str,
-        Field(description="Where to write the .vrm, as a normal Linux path. "
-                          "Translated to the Proton prefix's Z:\\ mapping for "
-                          "the Wine save dialog."),
+        Field(description="Where to write the .vrm: an absolute Windows path "
+                          "or a name relative to the server's out dir. The "
+                          "file must NOT exist yet - this tool never "
+                          "overwrites."),
     ],
     avatar_name: Annotated[
         str,
@@ -839,9 +830,10 @@ async def vroid_export_vrm(
 
     Editor toolbar share icon -> 'Export as VRM' -> the blue Export pill ->
     the VRM Settings modal (fills Avatar Name and Creators, picks the export
-    format, scrolls to the bottom and clicks Export) -> Wine's save dialog
-    (types a Z:\\ path and presses Return) -> waits for the file size to stop
-    growing.
+    format, scrolls to the bottom and clicks Export) -> the Windows Save As
+    dialog (sets the path, reads it back, presses Save) -> waits for the file
+    size to stop growing, then checks it starts with a glTF 2.0 header and
+    declares a VRM extension.
 
     Must be started from the EDITOR screen with a model loaded. Takes 30 s to
     a few minutes depending on the model. Returns the written path and its
@@ -852,15 +844,13 @@ async def vroid_export_vrm(
 
     def work() -> dict[str, Any]:
         _ensure_ready()
-        target = Path(path).expanduser()
-        if not target.is_absolute():
-            target = OUT / target
-        written = A.export_vrm(target, avatar_name=avatar_name,
+        written = A.export_vrm(path, avatar_name=avatar_name,
                                creators=creator, timeout=timeout,
                                version=version)
-        return {"path": str(written), "bytes": written.stat().st_size,
+        info = check_glb(written)
+        return {"path": str(written), "bytes": info["bytes"],
                 "avatar_name": avatar_name, "creator": creator,
-                "vrm_version": version}
+                "vrm_version": info["vrm"]}
 
     return await _blocking(work)
 
@@ -871,8 +861,8 @@ async def vroid_save_project(
         str | None,
         Field(description="Save As target: a bare name (written into the "
                           "server's out dir as <name>.vroid) or an absolute "
-                          "Linux path. Omit to do a plain Save, which "
-                          "silently overwrites the project's existing file."),
+                          "Windows path; must not exist yet. Omit to do a "
+                          "plain Save, which updates the project's own file."),
     ] = None,
     timeout: Annotated[
         float, Field(description="Seconds to wait for the file to be written.")
@@ -880,11 +870,11 @@ async def vroid_save_project(
 ) -> dict[str, Any]:
     """Save the .vroid project - plain Save, or Save As to an explicit path.
 
-    With `name`: presses Ctrl+Shift+S and drives Wine's save dialog the same
+    With `name`: presses Ctrl+Shift+S and drives the Save As dialog the same
     way the VRM export does, then waits for the file. Without `name`: opens
-    the hamburger menu and clicks Save, which overwrites the project's
-    existing file and opens the Wine dialog only if the project has never
-    been saved (in that case call this again WITH a name).
+    the hamburger menu and clicks Save, which updates the project's own file
+    and opens the Save As dialog only if the project has never been saved
+    (in that case cancel it and call this again WITH a name).
 
     Worth doing before any risky experiment: nothing else in this server
     persists your work, and vroid_launch(restart=true) discards it.
@@ -893,16 +883,13 @@ async def vroid_save_project(
     def work() -> dict[str, Any]:
         _ensure_ready()
         if name:
-            target = Path(name).expanduser()
-            if not target.is_absolute():
-                target = OUT / target
-            written = A.save_project_as(target, timeout=timeout)
+            written = A.save_project_as(name, timeout=timeout)
             return {"saved": str(written), "bytes": written.stat().st_size,
                     "mode": "save-as"}
         A.save_project()
         return {"saved": None, "mode": "save",
                 "note": "plain Save; if this project had never been saved a "
-                        "Wine dialog is now open - screenshot with "
+                        "Save As dialog is now open - screenshot with "
                         "whole_screen=true and check."}
 
     return await _blocking(work)

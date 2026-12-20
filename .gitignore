@@ -6,11 +6,6 @@ __pycache__/
 dist/
 build/
 
-# native build products (built by native/build.sh)
-native/vpointer
-native/wlr-virtual-pointer-unstable-v1-client-protocol.h
-native/wlr-virtual-pointer-unstable-v1-protocol.c
-
 # runtime output
 captures/
 out/

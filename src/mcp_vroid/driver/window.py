@@ -1,125 +1,260 @@
-"""Find / launch / focus the VRoid Studio window through hyprctl."""
+"""Find / launch / focus the VRoid Studio window through Win32 (ctypes).
+
+Coordinates: the process is made per-monitor DPI aware on import, so every
+rect Windows hands back, every capture pixel and every SendInput target is
+the same *physical screen pixel* space. No scale factors anywhere.
+"""
 from __future__ import annotations
 
-import json
-import subprocess
+import ctypes
+import os
 import time
+from ctypes import wintypes as wt
 from dataclasses import dataclass
 
 STEAM_APPID = "1486350"
+UNITY_CLASS = "UnityWndClass"
+EXE_HINT = "vroidstudio"           # VRoidStudio.exe
+TITLE_HINT = "vroid studio"
+DIALOG_CLASS = "#32770"            # standard Windows dialog (Save As, message boxes)
 
-# VRoid runs under Proton, so it is an XWayland window. Hyprland reports
-#   class = "steam_app_1486350"   title = "VRoid Studio 2.14.0"
-CLASS_HINTS = ("vroidstudio", "vroid studio", f"steam_app_{STEAM_APPID}")
-TITLE_HINTS = ("vroid",)
-
-WORKSPACE = 9  # dedicated workspace we drive VRoid on
-
-
-def hyprctl(*args: str) -> str:
-    return subprocess.run(
-        ["hyprctl", *args], capture_output=True, text=True, check=True
-    ).stdout
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
-def hyprctl_json(*args: str):
-    return json.loads(hyprctl("-j", *args))
+def make_dpi_aware() -> None:
+    """Per-monitor v2 so rects, captures and input share one pixel space."""
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):  # pre-1703 Windows
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
 
 
-def dispatch(lua: str) -> str:
-    """Hyprland >= 0.55 takes Lua dispatchers, e.g.
-    hyprctl dispatch 'hl.dsp.window.close()'.
-    """
-    out = hyprctl("dispatch", lua)
-    if out.strip().startswith("error"):
-        raise RuntimeError(f"hyprctl dispatch failed: {lua}\n{out}")
+make_dpi_aware()
+
+EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+user32.EnumWindows.argtypes = [EnumWindowsProc, wt.LPARAM]
+user32.EnumChildWindows.argtypes = [wt.HWND, EnumWindowsProc, wt.LPARAM]
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.MonitorFromWindow.restype = wt.HANDLE
+user32.MonitorFromRect.restype = wt.HANDLE
+user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.SendMessageW.restype = ctypes.c_ssize_t
+kernel32.OpenProcess.restype = wt.HANDLE
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+# --- small Win32 helpers ----------------------------------------------------
+
+def _text(hwnd) -> str:
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
+def _class(hwnd) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _pid(hwnd) -> int:
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def _exe(pid: int) -> str:
+    h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wt.DWORD(1024)
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _top_windows() -> list:
+    out = []
+
+    @EnumWindowsProc
+    def cb(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            out.append(hwnd)
+        return True
+
+    user32.EnumWindows(cb, 0)
     return out
 
 
-def _win_expr(win: "Window | None") -> str:
-    return f"hl.get_window('address:{win.address}')" if win else "nil"
+def child_windows(hwnd) -> list:
+    out = []
+
+    @EnumWindowsProc
+    def cb(h, _):
+        out.append(h)
+        return True
+
+    user32.EnumChildWindows(hwnd, cb, 0)
+    return out
 
 
-def notify(msg: str, ms: int = 3000, color: str = "rgb(88aaff)") -> None:
-    subprocess.run(["hyprctl", "notify", "1", str(ms), color, msg],
-                   capture_output=True)
+def client_rect(hwnd) -> tuple[int, int, int, int]:
+    """(x, y, w, h) of the client area in screen pixels."""
+    r = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(r))
+    pt = wt.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    return pt.x, pt.y, r.right - r.left, r.bottom - r.top
 
+
+def window_rect(hwnd) -> tuple[int, int, int, int]:
+    r = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+def monitor_rect(hwnd) -> tuple[int, int, int, int]:
+    """(x, y, w, h) of the monitor the window is (mostly) on."""
+    mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(mi))
+    r = mi.rcMonitor
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+def virtual_screen() -> tuple[int, int, int, int]:
+    """(x, y, w, h) of the whole multi-monitor desktop."""
+    g = user32.GetSystemMetrics
+    return g(76), g(77), g(78), g(79)
+
+
+def get_text(hwnd) -> str:
+    """WM_GETTEXT - reads a control in another process (an Edit box)."""
+    n = user32.SendMessageW(hwnd, 0x000E, 0, 0)  # WM_GETTEXTLENGTH
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.SendMessageW(hwnd, 0x000D, n + 1, ctypes.addressof(buf))  # WM_GETTEXT
+    return buf.value
+
+
+def set_text(hwnd, text: str) -> None:
+    buf = ctypes.create_unicode_buffer(text)
+    user32.SendMessageW(hwnd, 0x000C, 0, ctypes.addressof(buf))  # WM_SETTEXT
+
+
+# --- the VRoid window -------------------------------------------------------
 
 @dataclass
 class Window:
-    address: str
+    address: str      # hwnd as hex, kept under the upstream field name
     cls: str
     title: str
-    x: int
+    x: int            # client area, screen pixels
     y: int
     w: int
     h: int
-    workspace: int
+    pid: int
+    exe: str
     focused: bool
-    fullscreen: bool = False
+    maximized: bool = False
+
+    @property
+    def hwnd(self) -> int:
+        return int(self.address, 16)
 
     @property
     def geometry(self) -> tuple[int, int, int, int]:
-        """(x, y, w, h) in Hyprland *layout* (logical) coordinates."""
         return (self.x, self.y, self.w, self.h)
 
     def to_layout(self, x: float, y: float) -> tuple[float, float]:
-        """Window-relative point -> layout point."""
+        """Window-relative point -> screen point."""
         return (self.x + x, self.y + y)
 
 
-def _clients() -> list[dict]:
-    return hyprctl_json("clients")
+def looks_like_vroid(cls: str, title: str, exe: str) -> bool:
+    """A Unity window that is VRoid by exe name or title. A browser tab
+    called 'VRoid Studio' has the wrong class, so it never matches."""
+    if cls != UNITY_CLASS:
+        return False
+    return (EXE_HINT in os.path.basename(exe).lower()
+            or title.lower().startswith(TITLE_HINT))
 
 
-def _mk(c: dict) -> Window:
-    return Window(
-        address=c["address"], cls=c.get("class", ""), title=c.get("title", ""),
-        x=c["at"][0], y=c["at"][1], w=c["size"][0], h=c["size"][1],
-        workspace=c["workspace"]["id"], focused=c.get("focusHistoryID", -1) == 0,
-        fullscreen=bool(c.get("fullscreen", 0)),
-    )
+def _mk(hwnd) -> Window:
+    pid = _pid(hwnd)
+    x, y, w, h = client_rect(hwnd)
+    return Window(address=hex(hwnd), cls=_class(hwnd), title=_text(hwnd),
+                  x=x, y=y, w=w, h=h, pid=pid, exe=_exe(pid),
+                  focused=user32.GetForegroundWindow() == hwnd,
+                  maximized=bool(user32.IsZoomed(hwnd)))
 
 
 def find_window() -> Window | None:
-    """Return the VRoid Studio window, or None. Never matches anything else."""
-    for c in _clients():
-        cls = (c.get("class") or "").lower()
-        title = (c.get("title") or "").lower()
-        if any(h in cls for h in CLASS_HINTS) or any(h in title for h in TITLE_HINTS):
-            # Guard against e.g. a browser tab named "VRoid": require the
-            # window class to look like the game, or an exact-ish title.
-            if any(h in cls for h in CLASS_HINTS) or title.startswith("vroid studio"):
-                return _mk(c)
+    """Return the VRoid Studio main window, or None. Never matches anything else."""
+    for hwnd in _top_windows():
+        cls = _class(hwnd)
+        if cls == UNITY_CLASS and looks_like_vroid(cls, _text(hwnd), _exe(_pid(hwnd))):
+            return _mk(hwnd)
     return None
 
 
 def is_vroid_focused() -> bool:
-    try:
-        a = hyprctl_json("activewindow")
-    except subprocess.CalledProcessError:
-        return False
-    if not a or "class" not in a:
-        return False
-    cls = (a.get("class") or "").lower()
-    title = (a.get("title") or "").lower()
-    return any(h in cls for h in CLASS_HINTS) or title.startswith("vroid studio")
+    """True when the foreground window belongs to the VRoid process - the
+    main window or one of its own dialogs (the Save As dialog is one)."""
+    win = find_window()
+    fg = user32.GetForegroundWindow()
+    return bool(win and fg and _pid(fg) == win.pid)
 
 
 def assert_vroid_focused() -> None:
     if not is_vroid_focused():
-        a = hyprctl_json("activewindow")
+        fg = user32.GetForegroundWindow()
         raise RuntimeError(
             "refusing to act: focused window is not VRoid Studio "
-            f"(class={a.get('class')!r} title={a.get('title')!r})"
+            f"(class={_class(fg)!r} title={_text(fg)!r})"
         )
 
 
+def foreground() -> int:
+    return user32.GetForegroundWindow() or 0
+
+
+def describe(hwnd: int) -> dict:
+    return {"hwnd": hex(hwnd), "class": _class(hwnd), "title": _text(hwnd)}
+
+
+def dialogs() -> list[int]:
+    """Visible standard dialogs owned by the VRoid process (Save As, ...)."""
+    win = find_window()
+    if win is None:
+        return []
+    return [h for h in _top_windows()
+            if _class(h) == DIALOG_CLASS and _pid(h) == win.pid]
+
+
 def launch() -> None:
-    subprocess.Popen(
-        ["steam", f"steam://rungameid/{STEAM_APPID}"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    os.startfile(f"steam://rungameid/{STEAM_APPID}")
+
+
+def kill() -> None:
+    """Force-quit VRoid Studio (unsaved work is lost)."""
+    win = find_window()
+    if win is None:
+        return
+    h = kernel32.OpenProcess(0x0001, False, win.pid)  # PROCESS_TERMINATE
+    if h:
+        kernel32.TerminateProcess(h, 1)
+        kernel32.CloseHandle(h)
 
 
 def wait_for_window(timeout: float = 180.0, poll: float = 2.0) -> Window:
@@ -140,76 +275,64 @@ def launch_and_wait(timeout: float = 240.0) -> Window:
     return wait_for_window(timeout)
 
 
-# --- workspace juggling -----------------------------------------------------
-
-def active_workspace() -> int:
-    return hyprctl_json("activeworkspace")["id"]
-
-
-def park(win: Window, workspace: int = WORKSPACE) -> None:
-    """Move VRoid to its own workspace without switching to it."""
-    if win.workspace != workspace:
-        dispatch(f"hl.dsp.window.move({{ workspace = {workspace}, "
-                 f"silent = true, window = {_win_expr(win)} }})")
-        time.sleep(0.3)
+def on_screen(rect: tuple[int, int, int, int]) -> bool:
+    """True if the rect overlaps any monitor."""
+    x, y, w, h = rect
+    r = wt.RECT(x, y, x + w, y + h)
+    return bool(user32.MonitorFromRect(ctypes.byref(r), 0))  # DEFAULTTONULL
 
 
-def enter(workspace: int = WORKSPACE) -> int:
-    """Switch to the driving workspace; returns the workspace we came from."""
-    prev = active_workspace()
-    if prev != workspace:
-        dispatch(f"hl.dsp.focus({{ workspace = {workspace} }})")
-        time.sleep(0.3)
-    return prev
+def bring_on_screen(win: Window) -> None:
+    """A window that opened off every monitor goes to the primary one."""
+    if on_screen(window_rect(win.hwnd)):
+        return
+    user32.ShowWindow(win.hwnd, 9)  # SW_RESTORE
+    user32.SetWindowPos(win.hwnd, 0, 40, 40, 0, 0, 0x0001 | 0x0004)  # NOSIZE|NOZORDER
+    time.sleep(0.3)
 
 
-def leave(prev: int) -> None:
-    if active_workspace() != prev:
-        dispatch(f"hl.dsp.focus({{ workspace = {prev} }})")
-
-
-def dismiss_screensaver() -> bool:
-    """Close an idle screensaver overlay if one grabbed the session.
-
-    Only ever closes a window whose class contains "screensaver" - the same
-    thing any keypress would do, but without typing into an unknown window.
-    """
-    for c in _clients():
-        if "screensaver" in (c.get("class") or "").lower():
-            dispatch(f"hl.dsp.window.close({{ window = "
-                     f"hl.get_window('address:{c['address']}') }})")
-            time.sleep(1.0)
-            return True
-    return False
+def focus_hwnd(hwnd: int) -> bool:
+    """SetForegroundWindow, borrowing the current foreground thread's input
+    state so Windows' focus-stealing rules let it through."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    fg = user32.GetForegroundWindow()
+    me = kernel32.GetCurrentThreadId()
+    other = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = bool(other and other != me and user32.AttachThreadInput(me, other, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(me, other, False)
+    time.sleep(0.25)
+    return user32.GetForegroundWindow() == hwnd
 
 
 def focus(win: Window | None = None) -> Window:
     win = win or find_window()
     if win is None:
         raise RuntimeError("VRoid Studio window not found")
-    dispatch(f"hl.dsp.focus({{ window = {_win_expr(win)} }})")
-    time.sleep(0.25)
+    if not is_vroid_focused():
+        focus_hwnd(win.hwnd)
     return find_window() or win
 
 
-def fullscreen(win: Window | None = None) -> Window:
-    """Make VRoid maximised/fullscreen so geometry is stable across runs."""
+def maximize(win: Window | None = None) -> Window:
+    """Maximise so geometry - and every coordinate read off a capture - is
+    stable across runs."""
     win = focus(win)
-    if not win.fullscreen:
-        dispatch("hl.dsp.window.fullscreen()")
+    if not win.maximized:
+        user32.ShowWindow(win.hwnd, 3)  # SW_MAXIMIZE
         time.sleep(0.6)
     return find_window() or win
 
 
-def prepare(timeout: float = 240.0) -> tuple[Window, int]:
-    """Launch if needed, park on our workspace, switch there, focus, maximise.
-
-    Returns (window, previous_workspace) so the caller can restore.
-    """
+def prepare(timeout: float = 240.0) -> Window:
+    """Launch if needed, bring on-screen, focus, maximise, check focus."""
     win = launch_and_wait(timeout)
-    dismiss_screensaver()
-    park(win)
-    prev = enter()
-    win = fullscreen(win)
+    bring_on_screen(win)
+    win = maximize(win)
     assert_vroid_focused()
-    return win, prev
+    return win

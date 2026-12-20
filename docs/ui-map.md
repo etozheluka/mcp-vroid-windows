@@ -1,5 +1,10 @@
 # VRoid Studio UI map
 
+> **Windows port note:** this map is upstream's, measured on Linux with VRoid
+> fullscreen. On Windows the capture is the maximised window's client area,
+> and step 4 of the export is the native Windows Save As dialog (driven by
+> Win32 messages, no `Z:\` path), not Wine's.
+
 VRoid Studio **2.14.0**, English UI, captured fullscreen at **2560 × 1440**
 (Hyprland layout 2048 × 1152, scale 1.25). All coordinates below are **image
 px** — the space `vroid_click` and `vroid_find_text` use by default.

@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .capture import Shot
+from .paths import tesseract
 
 
 @dataclass
@@ -54,10 +55,16 @@ def ocr_words(img: Image.Image | Shot, upscale: float = 2.0,
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "ocr.png"
         prepped.save(p)
-        out = subprocess.run(
-            ["tesseract", str(p), "stdout", "-l", lang, "--psm", str(psm), "tsv"],
-            capture_output=True, text=True,
-        )
+        try:
+            out = subprocess.run(
+                [tesseract(), str(p), "stdout", "-l", lang, "--psm", str(psm), "tsv"],
+                capture_output=True, text=True, encoding="utf-8",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except FileNotFoundError:
+            raise RuntimeError(
+                f"tesseract not found at {tesseract()!r}: install Tesseract for "
+                "Windows or set MCP_VROID_TESSERACT") from None
     matches: list[Match] = []
     lines = out.stdout.splitlines()
     if not lines:

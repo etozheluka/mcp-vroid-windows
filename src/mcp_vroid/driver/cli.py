@@ -1,6 +1,6 @@
 """vroid-driver CLI:  python -m driver.cli <subcommand>
 
-    launch                      launch VRoid, park it on ws 9, focus, fullscreen
+    launch                      launch VRoid, bring on-screen, focus, maximise
     shot [tag]                  screenshot the window -> captures/NNN-tag.png
     screen                      print which screen we're on
     text [--region x,y,w,h]     dump every word tesseract sees, with centres
@@ -13,7 +13,6 @@
     slider "Fem Height" 0.6     set a Parameters value
     new-character [Fem|Masc]    start screen -> new model
     export out/spike.vrm        full Export-as-VRM walk
-    restore                     switch back to the workspace you came from
 
 Every acting subcommand refuses to run unless VRoid Studio is the focused
 window.
@@ -40,15 +39,13 @@ def _region(spec: str | None):
 
 
 def main(argv=None) -> int:
-    from ..session_env import ensure_session_env
-    ensure_session_env()
     p = argparse.ArgumentParser(prog="vroid-driver", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("launch").add_argument("--timeout", type=float, default=240)
     sp = sub.add_parser("shot"); sp.add_argument("tag", nargs="?", default="")
-    sp.add_argument("--screen", action="store_true", help="whole output, not just VRoid")
+    sp.add_argument("--screen", action="store_true", help="whole monitor, not just VRoid")
     sub.add_parser("screen")
     sp = sub.add_parser("text"); sp.add_argument("--region")
     sp = sub.add_parser("find"); sp.add_argument("needle"); sp.add_argument("--region")
@@ -75,19 +72,14 @@ def main(argv=None) -> int:
     sp = sub.add_parser("export")
     sp.add_argument("out", nargs="?", default=None)
     sp.add_argument("--name", default="SpikeAvatar")
-    sp.add_argument("--creators", default="arrakis-vroid-driver")
-    sp = sub.add_parser("restore"); sp.add_argument("workspace", type=int)
+    sp.add_argument("--creators", default="mcp-vroid")
 
     a = p.parse_args(argv)
 
     if a.cmd == "launch":
-        win, prev = W.prepare(a.timeout)
-        print(json.dumps({"address": win.address, "title": win.title,
-                          "geometry": win.geometry, "previous_workspace": prev}))
-        return 0
-
-    if a.cmd == "restore":
-        W.leave(a.workspace)
+        win = W.prepare(a.timeout)
+        print(json.dumps({"hwnd": win.address, "title": win.title,
+                          "geometry": win.geometry}))
         return 0
 
     if a.cmd == "shot":

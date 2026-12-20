@@ -1,10 +1,9 @@
-"""GUI-automation driver for VRoid Studio on Hyprland/Wayland.
+"""GUI-automation driver for VRoid Studio on Windows.
 
-The loop is: capture (grim) -> locate (tesseract OCR / cv2 template match)
--> act (wlr virtual pointer for the mouse, X11 XTEST for keys/wheel)
+The loop is: capture (Pillow ImageGrab) -> locate (tesseract OCR / cv2
+template match) -> act (Win32 SendInput for mouse and keyboard)
 -> capture again.
 
-Originally written as the `tools/vroid-driver` spike in the author's
-`arrakis` project; vendored here as the engine under the MCP server.
+Ported from the Linux/Hyprland driver in nhodges/mcp-vroid.
 """
-from .paths import CAPTURES, OUT, VPOINTER  # noqa: F401
+from .paths import CAPTURES, OUT  # noqa: F401
