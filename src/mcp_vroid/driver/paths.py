@@ -2,11 +2,11 @@
 
     MCP_VROID_CAPTURES   screenshots     default Documents\\mcp-vroid\\captures
     MCP_VROID_OUT        exported files  default Documents\\mcp-vroid\\out
+    MCP_VROID_TESSERACT  tesseract.exe   default the UB-Mannheim install path, then PATH
 
 Not %LOCALAPPDATA%: a packaged (MSIX) client such as the Claude desktop app
 redirects its children's writes there into its own private folder, so files
 would land somewhere the user never looks.
-    MCP_VROID_TESSERACT  tesseract.exe   default the UB-Mannheim install path, then PATH
 """
 from __future__ import annotations
 
