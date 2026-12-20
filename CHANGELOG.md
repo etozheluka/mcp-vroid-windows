@@ -23,6 +23,9 @@ follow [semantic versioning](https://semver.org/).
   (`MCP_VROID_MAX_OPS`); exported files must be glTF 2.0 with a VRM
   extension; clicks held 100 ms for Unity.
 * Offline tests (`tests/test_offline.py`).
+* README: step-by-step Windows setup, Claude Code / Claude Desktop config,
+  licensing (code, third-party, VRM avatar licence fields), tips and
+  troubleshooting; credits to the Linux original up top.
 
 ### Removed
 

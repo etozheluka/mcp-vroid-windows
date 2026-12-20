@@ -1,19 +1,23 @@
 [project]
 name = "mcp-vroid-windows"
 version = "0.1.0"
-description = "Drive VRoid Studio from any MCP client on Windows - GUI automation with OCR and SendInput (port of mcp-vroid)"
+description = "MCP server for VRoid Studio on Windows: let Claude or any MCP client build and export VRM avatars (Windows port of mcp-vroid)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "Nuri Hodges" }, { name = "Windows port contributors" }]
+authors = [{ name = "Nuri Hodges" }, { name = "etozheluka" }]
 keywords = [
     "mcp",
     "model-context-protocol",
     "vroid",
+    "vroid-studio",
     "vrm",
     "gui-automation",
     "windows",
     "3d",
+    "avatar",
+    "claude",
+    "mcp-server",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -40,6 +44,8 @@ mcp-vroid = "mcp_vroid.server:main"
 vroid-driver = "mcp_vroid.driver.cli:main"
 
 [project.urls]
+Homepage = "https://github.com/etozheluka/mcp-vroid-windows"
+Issues = "https://github.com/etozheluka/mcp-vroid-windows/issues"
 Upstream = "https://github.com/nhodges/mcp-vroid"
 
 [build-system]
