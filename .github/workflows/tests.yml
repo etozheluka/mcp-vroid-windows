@@ -1,0 +1,30 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest (Windows, Python ${{ matrix.python }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      # The OCR tests skip without Tesseract; install it so they run.
+      - name: Install Tesseract
+        run: choco install tesseract --no-progress -y
+      - run: uv sync --locked
+      # -p no:anyio: the anyio plugin that mcp pulls in is not needed by these tests.
+      - run: uv run pytest -v -p no:anyio
