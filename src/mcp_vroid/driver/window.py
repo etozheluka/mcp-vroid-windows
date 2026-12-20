@@ -340,14 +340,30 @@ def place(win: Window | None = None) -> Window:
             user32.ShowWindow(win.hwnd, 3)  # SW_MAXIMIZE
             time.sleep(0.6)
         return find_window() or win
-    want = split_rect(monitor_rect(win.hwnd, work=True), side,
-                      float(os.environ.get("MCP_VROID_SPLIT", "0.6")))
+    work = monitor_rect(win.hwnd, work=True)
+    # Leave a layout the user (or Windows Snap) already made: moving a
+    # snapped window again pops up Snap Assist, which steals the foreground.
+    if not win.maximized and already_on_side(win.geometry, work, side):
+        return win
+    want = split_rect(work, side, float(os.environ.get("MCP_VROID_SPLIT", "0.6")))
     if win.maximized:
         user32.ShowWindow(win.hwnd, 9)  # SW_RESTORE
-    if window_rect(win.hwnd) != want:
-        user32.SetWindowPos(win.hwnd, 0, *want, 0x0004)  # NOZORDER
-        time.sleep(0.6)
+    user32.SetWindowPos(win.hwnd, 0, *want, 0x0004)  # NOZORDER
+    time.sleep(0.6)
     return find_window() or win
+
+
+MIN_SPLIT_W = 1200   # two fixed-width side panels plus a usable viewport
+
+
+def already_on_side(client: tuple[int, int, int, int],
+                    work: tuple[int, int, int, int], side: str) -> bool:
+    """Client area hugs `side` of the work area, is full height and wide
+    enough for VRoid's panels (small slack for invisible borders)."""
+    x, y, w, h = client
+    wx, wy, ww, wh = work
+    edge = abs(x - wx) <= 40 if side == "left" else abs((x + w) - (wx + ww)) <= 40
+    return edge and w >= MIN_SPLIT_W and h >= wh * 0.9
 
 
 def prepare(timeout: float = 240.0) -> Window:

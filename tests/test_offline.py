@@ -195,3 +195,12 @@ def test_anchors_match_upstream_when_full_size_and_hug_edges_when_split():
     assert 1320 < A._xr(split, 0.9435) < 1503
     assert 15 < A._xl(split, 0.0094) < 35
     assert A._xc(split, 0.5) == 760
+
+
+def test_already_on_side_keeps_a_snapped_layout():
+    work = (0, 0, 2560, 1400)
+    assert W.already_on_side((1, 31, 1278, 1370), work, "left")       # Windows half snap
+    assert not W.already_on_side((1, 31, 1278, 1370), work, "right")
+    assert W.already_on_side((1282, 31, 1278, 1370), work, "right")
+    assert not W.already_on_side((1, 31, 900, 1370), work, "left")     # too narrow
+    assert not W.already_on_side((300, 31, 1500, 1370), work, "left")  # floating
