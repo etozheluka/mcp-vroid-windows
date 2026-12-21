@@ -10,10 +10,11 @@ labels: bug
 
 **Environment**
 
-- Compositor and version (`hyprctl version | head -1`):
+- Windows version (`winver`):
 - VRoid Studio version, and UI language:
-- Monitor resolution and scale:
-- Install: Steam/Proton, or something else?
+- Monitor resolution and display scale (Settings → Display):
+- `MCP_VROID_PLACE` setting, if any:
+- MCP client (Claude Code, Claude Desktop, …):
 
 **`vroid_status` output**
 
@@ -24,5 +25,5 @@ labels: bug
 **Capture from the failing step**
 
 <!-- The path is in the tool result; the file is under
-     $XDG_STATE_HOME/mcp-vroid/captures. Drag it in if it shows nothing
-     private. -->
+     Documents\mcp-vroid\captures unless MCP_VROID_CAPTURES is set.
+     Drag it in if it shows nothing private. -->
